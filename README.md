@@ -9,3 +9,4 @@
 | # | Тема | О чём | Статус |
 |---|------|-------|--------|
 | 01 | [Octane и жизненный цикл](topics/01-octane-lifecycle/) | boot-per-request против долгоживущих воркеров, `shared-nothing` ломается, утечки состояния между запросами | 🟨 |
+| 02 | [Жизненный цикл запроса в Laravel](topics/02-request-lifecycle/) | `public/index.php` → HTTP Kernel → middleware-луковица → Router → controller, три разных кэша, деплой | 🟨 |

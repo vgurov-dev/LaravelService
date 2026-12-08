@@ -51,3 +51,142 @@ class CurrentUserProfile
 2. Чем **singleton** в container отличается от **static property** с точки зрения времени жизни? А чем от них отличается **scoped**?
 3. Если сервис получил `Request` или `config` в конструкторе при старте воркера, что он увидит на десятом запросе? Как этого избежать?
 4. Защищает ли `max_requests` от утечки данных между пользователями или только от роста памяти? Почему?
+5. Сервис хранит текущего покупателя в `$this->buyer` и зарегистрирован через `singleton`. Приложение переводят на Octane. Что увидит второй покупатель и как это исправить?
+
+## Песочница на каждый запрос: `clone $app`
+
+### Что это
+
+В Octane приложение и **container** собираются один раз при старте worker, а на каждый запрос Octane делает **копию** эталонного `$app` — **sandbox** (песочницу). Запрос работает в песочнице, после ответа песочница выбрасывается.
+
+```php
+// упрощённо, по мотивам Laravel\Octane\Worker (Octane 2.26)
+$app = require 'bootstrap/app.php';          // один раз при старте worker
+$app->bootstrapWith($bootstrappers);         // providers загружены один раз
+
+while ($request = $worker->nextRequest()) {
+    $sandbox = clone $app;                   // песочница на один запрос
+    $response = $sandbox->make(Kernel::class)->handle($request);
+    $worker->respond($response);
+    $sandbox->make(Kernel::class)->terminate($request, $response);
+    unset($sandbox);                         // песочницу выбрасываем, $app живёт дальше
+}
+```
+
+Комментарий в самом `Worker::handle`:
+
+```php
+// We will clone the application instance so that we have a clean copy to switch
+// back to once the request has been handled. This allows us to easily delete
+// certain instances that got resolved / mutated during a previous request.
+CurrentApplication::set($sandbox = clone $this->app);
+```
+
+То есть `clone` нужен, чтобы **защитить эталонный `$app`**: всё, что запрос поменяет в контейнере (текущий `request`, привязки через `instance()`), останется в песочнице.
+
+### Как устроено внутри
+
+Подвох: `clone` в PHP **поверхностный** (**shallow copy**). Сам объект контейнера копируется, а объекты внутри него — нет: копируются только ссылки на них.
+
+```php
+class Cart { public array $items = []; }
+
+$app = new stdClass();
+$app->cart = new Cart();
+
+$sandbox = clone $app;
+$sandbox->cart->items[] = 'чужой товар';
+
+var_dump($app->cart->items);   // ['чужой товар'] — эталон тоже «испачкан»
+```
+
+Проверено на PHP 8.4. Поэтому **singleton**, созданный ещё при bootstrap, общий для всех песочниц. Если он запомнит пользователя, тот «протечёт» в следующий запрос. Именно поэтому утечки в Octane всё равно случаются.
+
+Глубокую копию можно сделать через `__clone()`, но Laravel не делает глубокую копию всех сервисов: это было бы слишком дорого.
+
+### Пример
+
+```php
+class BuyerContext { public ?string $buyer = null; }
+class Container { public array $instances = []; }   // упрощённая модель контейнера
+
+$app = new Container();
+// singleton создан при старте worker и лежит в эталонном $app
+$app->instances[BuyerContext::class] = new BuyerContext();
+
+$sandbox1 = clone $app;
+$sandbox1->instances[BuyerContext::class]->buyer = 'Алиса';
+
+$sandbox2 = clone $app;   // новый запрос, новый покупатель
+echo $sandbox2->instances[BuyerContext::class]->buyer;   // Алиса!
+```
+
+### Типичные ошибки
+
+1. **Думать, что `clone $app` полностью изолирует запросы.** Изолируется только сам контейнер, а не объекты-singletons внутри него.
+2. **Хранить данные пользователя в singleton, созданном при старте worker.** Для таких сервисов есть `scoped` (см. «Термины»).
+
+## Термины
+
+### Singleton
+
+**Singleton** (паттерн **GoF**) — класс, у которого может быть только один экземпляр. Классика: приватный конструктор и статический метод, который создаёт объект один раз:
+
+```php
+class Config
+{
+    private static ?Config $instance = null;
+    private function __construct() {}          // снаружи new Config() нельзя
+
+    public static function get(): Config
+    {
+        return self::$instance ??= new Config();   // создаём только при первом вызове
+    }
+}
+var_dump(Config::get() === Config::get());   // bool(true)
+```
+
+В **Laravel container** слово «singleton» означает другое: не запрет на `new`, а **правило контейнера**, сколько экземпляров он хранит.
+
+| Регистрация | Что отдаёт контейнер | Время жизни в Octane | Аналог в ASP.NET Core |
+|---|---|---|---|
+| `$app->bind(X::class)` | новый объект при каждом `make()` | новый при каждом `make()` | `AddTransient` |
+| `$app->singleton(X::class)` | один и тот же объект | живёт между запросами | `AddSingleton` |
+| `$app->scoped(X::class)` | один объект внутри «области» | сбрасывается после запроса | `AddScoped` |
+
+```php
+$c = new Illuminate\Container\Container();
+class Svc {}
+
+$c->bind(Svc::class);
+$c->singleton('single', Svc::class);
+$c->scoped('scoped', Svc::class);
+
+var_dump($c->make(Svc::class) === $c->make(Svc::class));    // false — каждый раз новый
+var_dump($c->make('single') === $c->make('single'));       // true
+$a = $c->make('scoped');
+$c->forgetScopedInstances();                                // граница запроса
+var_dump($a === $c->make('scoped'));                        // false — создан заново
+```
+
+Проверено на контейнере Laravel 13. Под php-fpm разница почти не важна: процесс всё равно умирает после запроса, и singleton там живёт один запрос. В Octane разница критична.
+
+```csharp
+services.AddSingleton<Cart>();   // один на всё приложение, общий для всех запросов
+services.AddScoped<Cart>();      // новый на каждый запрос
+```
+
+### `clone $app` как «создание scope»
+
+`clone $app` в Octane похож на создание **scope** в ASP.NET Core: для запроса создаётся своя область. Но scoped-сервисы свежие только если их сбросил Octane (`forgetScopedInstances`), а singletons общие, потому что клон поверхностный.
+
+```text
+php-fpm:  запрос → новый $app с нуля → умер вместе с запросом
+          клонировать нечего, общего ничего нет
+
+Octane:   процесс живёт долго, $app собран один раз (как static в C#)
+          на запрос: $sandbox = clone $app   ← попытка изолировать
+          но clone поверхностный: singleton-объекты внутри общие
+```
+
+Положил в singleton покупателя `$this->buyer` — следующий запрос его увидит, как `static`-поле, которое делят все потоки ThreadPool в C#.

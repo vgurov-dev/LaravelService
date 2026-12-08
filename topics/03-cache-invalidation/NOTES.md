@@ -150,3 +150,120 @@ ETL:      редко, но 50 000 сразу, фоном                    → 
 
 1. Как защититься от **cache stampede**? Посмотри, что дают `Cache::lock` и `Cache::flexible` в Laravel 13, и что такое **jittered TTL** (случайный разброс времени жизни). Какой способ для какого случая?
 2. ETL в Riv обновляет цены по поставщику: `Product::where('supplier_id', $id)->update([...])`, десятки тысяч строк. Спроектируй инвалидацию: какие ключи сбрасывать, когда и как не устроить stampede.
+
+## Redis: кэш и очереди в одном инстансе
+
+### Что это
+
+Кейс из Riv (реальный проект Влада):
+
+- **Кэш** на проде сегодня хранится в файлах: `CACHE_STORE=file`.
+- **Очереди** живут в Redis: `QUEUE_CONNECTION=redis`, через них идут фоновые задачи, `QUEUE_WORKER_REPLICAS=5`.
+- Контейнер Redis: `mem_limit=512M`, а внутри Redis `maxmemory 384mb` и `maxmemory-policy allkeys-lru` (ADR-0008).
+
+Какой драйвер очереди используется, решает `config/queue.php`:
+
+```php
+// config/queue.php
+'default' => env('QUEUE_CONNECTION', 'database'),
+```
+
+```dotenv
+# .env в Riv
+QUEUE_CONNECTION=redis
+CACHE_STORE=file
+```
+
+### Как устроено внутри
+
+**Риск.** У ключей кэша из `Cache::remember` есть **TTL**. У списков очереди, например `queues:default`, TTL **нет**. Политика **`allkeys-lru`** вытесняет **любые** ключи, начиная с тех, к которым давно не обращались (**LRU**, least recently used). Когда память доходит до `maxmemory`, Redis может вытеснить и ключ очереди: задачи исчезают **молча**, без исключения.
+
+```text
+сегодня:  Redis = в основном очереди            → места хватает, безопасно
+завтра:   CACHE_STORE=redis, политика та же
+          Redis = очереди + растущий кэш        → кэш добивает память до 384mb
+                                                → allkeys-lru вытесняет и очереди
+                                                → jobs пропали, ошибки нет
+```
+
+Проверено локально на Redis с `maxmemory 2mb` и `allkeys-lru`: положили 50 элементов в `queues:default` (db 0), потом заполнили кэш в db 1. Результат: `LLEN queues:default` стал `0`, `evicted_keys` вырос.
+
+**Ловушка с номерами БД.** В `config/database.php` Laravel разводит подключения по разным номерам баз Redis:
+
+```php
+// config/database.php
+'redis' => [
+    'default' => [
+        // ...
+        'database' => env('REDIS_DB', '0'),        // очереди
+    ],
+    'cache' => [
+        // ...
+        'database' => env('REDIS_CACHE_DB', '1'),  // кэш
+    ],
+],
+```
+
+Но `maxmemory` и политика вытеснения задаются **на весь инстанс**, а не на отдельную базу. В эксперименте выше кэш был в db 1, а очередь в db 0 — и очередь всё равно исчезла. Метафора: разные номера БД — это разные **папки в одном шкафу**, а не отдельный шкаф. Место в шкафу общее.
+
+### Вопросы (открытые)
+
+1. Какую политику поставить вместо `allkeys-lru`, чтобы очереди были в безопасности? Подсказка: у каких ключей есть TTL, а у каких нет? Посмотри, что делают `volatile-lru` и `noeviction`.
+2. Какой второй, более надёжный способ разделить кэш и очереди, совсем без хитростей с политикой? Подсказка: подумай, к чему привязан `maxmemory`.
+
+## Эксперимент: воспроизвести вытеснение очереди
+
+### План
+
+Воспроизводим локально в LaravelService. Идея: крошечный лимит памяти, кладём задачи в очередь без worker, потом забиваем кэш и смотрим, что стало с очередью.
+
+**1. Redis с маленьким лимитом.** Отдельный контейнер на порту 6399, чтобы не мешать другим:
+
+```bash
+docker run -d --name redis-evict -p 6399:6379 redis:7 \
+  redis-server --maxmemory 2mb --maxmemory-policy allkeys-lru
+```
+
+**2. Положить N задач в очередь, worker не запускать.** Через `redis-cli` напрямую (или через `dispatch()` в Laravel, если проект поднят):
+
+```bash
+for i in $(seq 1 50); do redis-cli -p 6399 rpush queues:default "job-$i"; done
+redis-cli -p 6399 llen queues:default      # ожидаем 50
+```
+
+Laravel добавляет к ключам свой префикс (`REDIS_PREFIX`), поэтому в реальном проекте имя ключа может быть вида `<prefix>queues:default`. Посмотреть все ключи очередей: `redis-cli -p 6399 --scan --pattern '*queues:*'`.
+
+**3. Забить кэш** (в db 1, как у Laravel для кэша):
+
+```bash
+for i in $(seq 1 3000); do
+  redis-cli -p 6399 -n 1 setex "cache:k$i" 600 "$(head -c 2000 /dev/zero | tr '\0' 'x')"
+done
+```
+
+`setex` ставит TTL 600 секунд, как `Cache::remember` с временем жизни.
+
+**4. Проверить, что стало с очередью:**
+
+```bash
+redis-cli -p 6399 llen queues:default          # сколько задач осталось
+redis-cli -p 6399 info stats | grep evicted_keys
+redis-cli -p 6399 info memory | grep -E "used_memory_human|maxmemory_human"
+redis-cli -p 6399 --stat                       # живая статистика раз в секунду
+```
+
+**5. Повторить** с другими политиками. Сменить политику на живом Redis:
+
+```bash
+redis-cli -p 6399 flushall
+redis-cli -p 6399 config set maxmemory-policy volatile-lru
+# потом то же с noeviction
+```
+
+### Таблица наблюдений (заполняет Влад)
+
+| Политика | `LLEN queues:default` в начале | `LLEN queues:default` после заполнения кэша | `evicted_keys` | Ошибка при записи? | Вывод |
+|---|---|---|---|---|---|
+| `allkeys-lru` | 50 | | | | |
+| `volatile-lru` | 50 | | | | |
+| `noeviction` | 50 | | | | |

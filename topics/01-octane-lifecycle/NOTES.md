@@ -190,3 +190,129 @@ Octane:   процесс живёт долго, $app собран один ра�
 ```
 
 Положил в singleton покупателя `$this->buyer` — следующий запрос его увидит, как `static`-поле, которое делят все потоки ThreadPool в C#.
+
+## Singleton: лазейки и починка
+
+### Что это
+
+У классического **singleton** (паттерн **GoF**) одна точка входа — `Config::get()`. Чтобы никто не сделал второй объект в обход неё, конструктор делают `private`:
+
+```php
+$a = Config::get();
+$b = new Config();   // Error: Call to private Config::__construct() from global scope
+```
+
+Но есть лазейка: **`clone`**. При клонировании конструктор **не вызывается**, поэтому `private __construct` не мешает:
+
+```php
+class Config
+{
+    private static ?Config $instance = null;
+    private function __construct() {}
+
+    public static function get(): Config
+    {
+        return self::$instance ??= new Config();
+    }
+}
+
+$a = Config::get();
+$b = clone $a;        // конструктор не вызывается → private не спасает
+var_dump($a === $b);  // bool(false) — уже два объекта!
+```
+
+Проверено на PHP 8.4.
+
+### Как устроено внутри
+
+За клонирование отвечает магический метод **`__clone()`**: PHP вызывает его на новом объекте сразу после копирования.
+
+Мелочь про названия: в PHP **нет** класса `NotImplementedException` (он есть в C#). Для «так делать нельзя» в PHP есть `LogicException`.
+
+### Практика
+
+1. Что дописать в класс `Config` одной строкой, чтобы `clone $a` падал с ошибкой, как `new Config()`? Какой магический метод и какая видимость?
+
+## Оператор `??=`: null coalescing assignment
+
+### Что это
+
+**`??=`** (**null coalescing assignment**, PHP 7.4) — это `??` вместе с присваиванием: «если слева `null`, положи значение справа, иначе не трогай».
+
+```php
+$this->buyer ??= auth()->user();
+
+// то же самое длинно:
+if ($this->buyer === null) {
+    $this->buyer = auth()->user();
+}
+```
+
+Такой же оператор есть в JS (ES2021), см. JsTraining, тема 01.
+
+### Как устроено внутри
+
+В Octane singleton-объект живёт между запросами (см. раздел про `clone $app`). Поэтому:
+
+```php
+class PriceService {
+    private ?Buyer $buyer = null;
+
+    public function buyer(): Buyer {
+        return $this->buyer ??= auth()->user();   // ← присвоится только ОДИН раз за жизнь worker
+    }
+}
+
+// запрос 1 (Иванов): $this->buyer = Иванов
+// запрос 2 (Петров) попал в тот же worker: ??= видит, что не null → вернёт Иванова
+```
+
+Петров может увидеть цены, скидки, а может и корзину Иванова. И это случится не всегда, а только если запрос попал в тот же worker. Такие баги самые противные: «у меня не воспроизводится».
+
+### Типичные ошибки
+
+1. **Считать `??=` «ленивым кэшем» без оглядки на время жизни объекта.** В php-fpm объект умирает после запроса, в Octane — нет.
+2. **Путать `??=` и обычное `=`.** `=` перезапишет всегда, `??=` — только если слева `null`.
+
+## PriceService: путь А vs путь Б
+
+### Что это
+
+Проблема: singleton + состояние пользователя в свойстве.
+
+```php
+// ПРОБЛЕМА: singleton + состояние в свойстве
+$this->app->singleton(PriceService::class);
+
+class PriceService {
+    private ?Buyer $buyer = null;
+
+    public function price(Product $p): float {
+        $this->buyer ??= auth()->user();          // запомнили Иванова навсегда
+        return $p->price * $this->buyer->discount;
+    }
+}
+```
+
+Два пути починки:
+
+```php
+// ПУТЬ А: меняем регистрацию, класс не трогаем
+$this->app->scoped(PriceService::class);   // на каждый запрос свежий объект
+```
+
+```php
+// ПУТЬ Б: класс ничего не запоминает, покупателя передают снаружи
+class PriceService {
+    public function price(Product $p, Buyer $buyer): float {
+        return $p->price * $buyer->discount;   // свойств нет — утекать нечему
+    }
+}
+
+// в контроллере:
+$service->price($product, $request->user());
+```
+
+### Вопрос (обсуждаем)
+
+Через полгода новый разработчик видит `scoped`, думает «а зачем, пусть будет `singleton`, так быстрее» и меняет строку. Что случится в варианте А, а что в варианте Б? Какой из двух ты бы принял на code review в Riv?

@@ -10,3 +10,4 @@
 |---|------|-------|--------|
 | 01 | [Octane и жизненный цикл](topics/01-octane-lifecycle/) | boot-per-request против долгоживущих воркеров, `shared-nothing` ломается, утечки состояния между запросами | 🟨 |
 | 02 | [Жизненный цикл запроса в Laravel](topics/02-request-lifecycle/) | `public/index.php` → HTTP Kernel → middleware-луковица → Router → controller, три разных кэша, деплой | 🟨 |
+| 03 | [Кэш и инвалидация](topics/03-cache-invalidation/) | Redis вместо `static`-кэша, TTL, инвалидация при записи, ETL и события, cache stampede, CAP vs PACELC | 🟨 |
